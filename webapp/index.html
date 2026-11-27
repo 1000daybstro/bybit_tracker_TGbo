@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Crypto Tracker & Solana Listings</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="header-title-group">
+        <h1>Crypto Tracker</h1>
+        <span id="env-badge" class="env-badge hidden">Preview</span>
+      </div>
+      <div class="sync-pill" id="sync-pill" title="Auto-refreshes live market data">
+        <span class="pulse-dot"></span>
+        <span id="sync-text">Live</span>
+      </div>
+    </header>
+
+    <nav class="tab-bar" role="tablist" aria-label="App sections">
+      <button
+        type="button"
+        class="tab-btn active"
+        id="tab-btn-bybit"
+        data-tab="bybit"
+        role="tab"
+        aria-selected="true"
+      >
+        Bybit Watchlist
+      </button>
+      <button
+        type="button"
+        class="tab-btn"
+        id="tab-btn-solana"
+        data-tab="solana"
+        role="tab"
+        aria-selected="false"
+      >
+        Solana Listings
+      </button>
+    </nav>
+
+    <div id="status-banner" class="status-banner hidden"></div>
+
+    <!-- Tab 1: Bybit Watchlist -->
+    <section id="panel-bybit" class="tab-panel" role="tabpanel">
+      <div class="search-section">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 21l-4.35-4.35M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15z" />
+          </svg>
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Search Bybit pairs (BTCUSDT, TONUSDT, SUIUSDT...)"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+          />
+          <button id="search-clear" class="icon-clear hidden" type="button" aria-label="Clear search">
+            &times;
+          </button>
+        </div>
+        <div id="search-results" class="search-results hidden" role="listbox"></div>
+      </div>
+
+      <div class="section-header">
+        <span>Watchlist · Tap coin for chart</span>
+        <span id="watchlist-count" class="count-label">0 coins</span>
+      </div>
+
+      <div id="watchlist" class="watchlist">
+        <div class="empty-state">Loading prices from Bybit...</div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Solana Listings -->
+    <section id="panel-solana" class="tab-panel hidden" role="tabpanel">
+      <div class="solana-controls-card">
+        <div class="toggle-row">
+          <div>
+            <div class="control-title">Solana Listing Push Alerts</div>
+            <div class="control-subtitle">Bot notifies on new DexScreener profiles (every 20s)</div>
+          </div>
+          <label class="switch" aria-label="Toggle Solana listing notifications">
+            <input type="checkbox" id="solana-notify-toggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="filter-row">
+          <span class="control-subtitle">Min Liquidity:</span>
+          <div class="liq-pills" role="group" aria-label="Minimum liquidity filter">
+            <button type="button" class="liq-btn active" data-liq="5000">$5k</button>
+            <button type="button" class="liq-btn" data-liq="20000">$20k</button>
+            <button type="button" class="liq-btn" data-liq="50000">$50k</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-header">
+        <span>Recent Solana Listings</span>
+        <span id="solana-count" class="count-label">0 tokens</span>
+      </div>
+
+      <div id="solana-feed" class="solana-feed">
+        <div class="empty-state">Loading Solana listings from DexScreener...</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Candlestick Chart Modal / Bottom Sheet -->
+  <div id="chart-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="chart-modal-symbol">
+    <div class="modal-sheet chart-sheet">
+      <div class="sheet-handle"></div>
+      <div class="modal-header">
+        <div>
+          <div class="chart-title-row">
+            <h2 id="chart-modal-symbol">SOLUSDT</h2>
+            <span id="chart-modal-change" class="change-badge neutral">—</span>
+          </div>
+          <p id="chart-modal-price" class="modal-subtitle">—</p>
+        </div>
+        <button id="chart-modal-close" class="close-btn" type="button" aria-label="Close chart">&times;</button>
+      </div>
+
+      <div class="timeframe-pills" role="group" aria-label="Chart timeframe">
+        <button type="button" class="tf-btn" data-interval="5">5m</button>
+        <button type="button" class="tf-btn" data-interval="15">15m</button>
+        <button type="button" class="tf-btn active" data-interval="60">1h</button>
+        <button type="button" class="tf-btn" data-interval="240">4h</button>
+        <button type="button" class="tf-btn" data-interval="D">1D</button>
+      </div>
+
+      <div class="chart-wrapper">
+        <div id="kline-chart" class="kline-chart"></div>
+        <div id="chart-loading" class="chart-loading hidden">Loading chart...</div>
+      </div>
+
+      <div class="chart-footer">
+        <button id="chart-add-alert-btn" class="primary-btn full-width" type="button">
+          🔔 Add Price Alert
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Price Alert Bottom Sheet / Modal -->
+  <div id="alert-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-symbol">
+    <div class="modal-sheet">
+      <div class="sheet-handle"></div>
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-symbol">SOLUSDT</h2>
+          <p id="modal-current-price" class="modal-subtitle">Current price: —</p>
+        </div>
+        <button id="modal-close" class="close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="alert-form" class="alert-form">
+        <label class="field-label" for="alert-price-input">Target Price (USD)</label>
+        <div class="input-row">
+          <input
+            id="alert-price-input"
+            type="number"
+            inputmode="decimal"
+            step="any"
+            min="0.00000001"
+            placeholder="0.00"
+            required
+          />
+        </div>
+
+        <div class="direction-toggle" role="group" aria-label="Alert condition">
+          <button type="button" class="dir-btn active" data-direction="above">
+            ▲ Crosses Above
+          </button>
+          <button type="button" class="dir-btn" data-direction="below">
+            ▼ Drops Below
+          </button>
+        </div>
+
+        <button id="alert-submit-btn" class="primary-btn" type="submit">
+          Create Price Alert
+        </button>
+      </form>
+
+      <div class="active-alerts-section">
+        <h3>Active Alerts</h3>
+        <div id="modal-alerts-list" class="modal-alerts-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
