@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import contextlib
 import html
+import logging
 import os
 from dataclasses import dataclass
 
@@ -19,8 +19,8 @@ from aiogram.types import (
     WebAppInfo,
 )
 from dotenv import load_dotenv
-from ai_analyst import AIAnalystError, analyze_symbol, format_analysis_caption
 
+from ai_analyst import AIAnalystError, analyze_symbol, format_analysis_caption
 from bybit_client import BybitAPIError, BybitClient, TickerInfo
 from database import Database
 
@@ -37,7 +37,8 @@ router = Router()
 class BotConfig:
     bot_token: str
     webapp_url: str
- gemini_api_key: str = ""
+    gemini_api_key: str = ""
+
 
 def load_config() -> BotConfig:
     """Load and validate bot environment variables."""
@@ -52,6 +53,7 @@ def load_config() -> BotConfig:
         webapp_url=webapp_url,
         gemini_api_key=gemini_api_key,
     )
+
 
 def format_price(price: float) -> str:
     """Format token prices cleanly across different magnitudes."""
@@ -158,6 +160,7 @@ async def handle_price(
         "<b>Tracked Prices (Bybit Spot)</b>\n\n" + "\n".join(lines)
     )
 
+
 def _normalize_analyze_symbol(raw_args: str | None) -> str:
     """Parse /analyze symbol argument, defaulting to SOLUSDT and appending USDT if omitted."""
     if not raw_args or not raw_args.strip():
@@ -168,6 +171,8 @@ def _normalize_analyze_symbol(raw_args: str | None) -> str:
     if not token.endswith(("USDT", "USDC", "BTC", "ETH", "EUR")):
         return f"{token}USDT"
     return token
+
+
 @router.message(Command("analyze"))
 async def handle_analyze(
     message: Message,
@@ -179,16 +184,43 @@ async def handle_analyze(
     """Generate a technical chart with EMA/Fibonacci and AI trade analysis via Gemini."""
     if message.from_user is None:
         return
+
     await db.add_user(
         user_id=message.from_user.id,
         username=message.from_user.username,
         first_name=message.from_user.first_name,
     )
+
     symbol = _normalize_analyze_symbol(command.args)
     status_msg = await message.answer(
         f"⏳ Analyzing <b>{html.escape(symbol)}</b> (1H + 4H charts &amp; Gemini AI)..."
     )
-    
+
+    try:
+        result = await analyze_symbol(
+            symbol=symbol,
+            bybit=bybit,
+            gemini_api_key=config.gemini_api_key,
+        )
+    except AIAnalystError as exc:
+        logger.warning("AI analysis failed for %s: %s", symbol, exc)
+        await status_msg.edit_text(f"⚠️ {html.escape(str(exc))}")
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Unexpected error during /analyze for %s: %s", symbol, exc)
+        await status_msg.edit_text("⚠️ Failed to complete analysis. Please try again later.")
+        return
+
+    photo = BufferedInputFile(
+        result.chart_png,
+        filename=f"{result.symbol}_analysis.png",
+    )
+    caption = format_analysis_caption(result, format_price)
+    await message.answer_photo(photo=photo, caption=caption)
+    with contextlib.suppress(Exception):
+        await status_msg.delete()
+
+
 async def main() -> None:
     config = load_config()
     db = Database()
