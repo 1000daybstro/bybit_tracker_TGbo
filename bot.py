@@ -2,15 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import contextlib
+import html
 import os
 from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 from dotenv import load_dotenv
+from ai_analyst import AIAnalystError, analyze_symbol, format_analysis_caption
 
 from bybit_client import BybitAPIError, BybitClient, TickerInfo
 from database import Database
@@ -28,17 +37,21 @@ router = Router()
 class BotConfig:
     bot_token: str
     webapp_url: str
-
+ gemini_api_key: str = ""
 
 def load_config() -> BotConfig:
     """Load and validate bot environment variables."""
     load_dotenv()
     bot_token = os.getenv("BOT_TOKEN", "").strip()
     webapp_url = os.getenv("WEBAPP_URL", "").strip()
+    gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not bot_token:
         raise RuntimeError("BOT_TOKEN is not set. Add it to your .env file.")
-    return BotConfig(bot_token=bot_token, webapp_url=webapp_url)
-
+    return BotConfig(
+        bot_token=bot_token,
+        webapp_url=webapp_url,
+        gemini_api_key=gemini_api_key,
+    )
 
 def format_price(price: float) -> str:
     """Format token prices cleanly across different magnitudes."""
@@ -145,7 +158,37 @@ async def handle_price(
         "<b>Tracked Prices (Bybit Spot)</b>\n\n" + "\n".join(lines)
     )
 
-
+def _normalize_analyze_symbol(raw_args: str | None) -> str:
+    """Parse /analyze symbol argument, defaulting to SOLUSDT and appending USDT if omitted."""
+    if not raw_args or not raw_args.strip():
+        return "SOLUSDT"
+    token = raw_args.strip().split()[0].lstrip("$").upper()
+    if not token:
+        return "SOLUSDT"
+    if not token.endswith(("USDT", "USDC", "BTC", "ETH", "EUR")):
+        return f"{token}USDT"
+    return token
+@router.message(Command("analyze"))
+async def handle_analyze(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    bybit: BybitClient,
+    config: BotConfig,
+) -> None:
+    """Generate a technical chart with EMA/Fibonacci and AI trade analysis via Gemini."""
+    if message.from_user is None:
+        return
+    await db.add_user(
+        user_id=message.from_user.id,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+    )
+    symbol = _normalize_analyze_symbol(command.args)
+    status_msg = await message.answer(
+        f"⏳ Analyzing <b>{html.escape(symbol)}</b> (1H + 4H charts &amp; Gemini AI)..."
+    )
+    
 async def main() -> None:
     config = load_config()
     db = Database()
