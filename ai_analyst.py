@@ -23,8 +23,8 @@ from pydantic import BaseModel, Field
 from bybit_client import BybitAPIError, BybitClient, Candle
 
 logger = logging.getLogger(__name__)
+GEMINI_MODEL = "gemini-3.8-flash"
 
-GEMINI_MODEL = "gemini-2.5-flash"
 FIB_RATIOS: tuple[float, ...] = (0.236, 0.382, 0.500, 0.618, 0.786)
 FIB_COLORS: tuple[str, ...] = ("#38bdf8", "#818cf8", "#facc15", "#fb923c", "#f472b6")
 
