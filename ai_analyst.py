@@ -5,6 +5,7 @@ import html
 import io
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -23,7 +24,14 @@ from pydantic import BaseModel, Field
 from bybit_client import BybitAPIError, BybitClient, Candle
 
 logger = logging.getLogger(__name__)
-GEMINI_MODEL = "gemini-3.8-flash"
+
+# Приоритетный список моделей для бесплатного пула (при 503/429 бот сам переключается на следующую)
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+)
 
 FIB_RATIOS: tuple[float, ...] = (0.236, 0.382, 0.500, 0.618, 0.786)
 FIB_COLORS: tuple[str, ...] = ("#38bdf8", "#818cf8", "#facc15", "#fb923c", "#f472b6")
@@ -67,6 +75,7 @@ class AnalysisResult:
     fib_levels: FibonacciLevels
     analysis: TradeAnalysis
     chart_png: bytes
+    model_used: str = ""
 
 
 def candles_to_dataframe(candles: list[Candle]) -> pd.DataFrame:
@@ -237,15 +246,22 @@ def _summarize_timeframe(name: str, df: pd.DataFrame) -> str:
         f"L={row.Low:.6g} C={row.Close:.6g} V={row.Volume:.2f}"
         for idx, row in df.tail(8).iterrows()
     ]
-    bars_text = "\n".join(recent_bars)
+    bars_text = "
+".join(recent_bars)
 
     return (
-        f"=== {name} ({len(df)} candles) ===\n"
-        f"Last Close: {last_close:.6g} | Period Change: {change_pct:+.2f}%\n"
-        f"High: {period_high:.6g} | Low: {period_low:.6g}\n"
-        f"EMA20: {ema20:.6g} | EMA50: {ema50:.6g}\n"
-        f"Last Volume: {last_vol:.2f} (Avg: {avg_vol:.2f})\n"
-        f"Recent 8 bars:\n{bars_text}"
+        f"=== {name} ({len(df)} candles) ===
+"
+        f"Last Close: {last_close:.6g} | Period Change: {change_pct:+.2f}%
+"
+        f"High: {period_high:.6g} | Low: {period_low:.6g}
+"
+        f"EMA20: {ema20:.6g} | EMA50: {ema50:.6g}
+"
+        f"Last Volume: {last_vol:.2f} (Avg: {avg_vol:.2f})
+"
+        f"Recent 8 bars:
+{bars_text}"
     )
 
 
@@ -256,21 +272,36 @@ def _build_gemini_prompt(
     df_4h: pd.DataFrame,
     fib: FibonacciLevels,
 ) -> str:
-    fib_lines = "\n".join(
+    fib_lines = "
+".join(
         f"- Fib {label}: {price:.6g}" for label, price in fib.levels.items()
     )
     return (
-        f"You are an expert cryptocurrency technical analyst.\n"
+        f"You are an expert cryptocurrency technical analyst.
+"
         f"Analyze the attached 1H candlestick chart (with EMA 20 in cyan, EMA 50 in orange, "
-        f"and Fibonacci retracement levels) alongside the 1H and 4H OHLCV metrics for {symbol} ({category}).\n\n"
-        f"{_summarize_timeframe('4H Timeframe', df_4h)}\n\n"
-        f"{_summarize_timeframe('1H Timeframe', df_1h)}\n\n"
-        f"=== Fibonacci Retracement ({fib.direction} swing: low={fib.swing_low:.6g}, high={fib.swing_high:.6g}) ===\n"
-        f"{fib_lines}\n\n"
-        f"Instructions:\n"
-        f"- Evaluate 4H trend structure and 1H momentum/pullbacks around EMA(20, 50) and Fibonacci levels.\n"
-        f"- Choose action: LONG, SHORT, or WAIT.\n"
-        f"- Provide realistic entry_price, stop_loss, take_profit, and risk_reward.\n"
+        f"and Fibonacci retracement levels) alongside the 1H and 4H OHLCV metrics for {symbol} ({category}).
+
+"
+        f"{_summarize_timeframe('4H Timeframe', df_4h)}
+
+"
+        f"{_summarize_timeframe('1H Timeframe', df_1h)}
+
+"
+        f"=== Fibonacci Retracement ({fib.direction} swing: low={fib.swing_low:.6g}, high={fib.swing_high:.6g}) ===
+"
+        f"{fib_lines}
+
+"
+        f"Instructions:
+"
+        f"- Evaluate 4H trend structure and 1H momentum/pullbacks around EMA(20, 50) and Fibonacci levels.
+"
+        f"- Choose action: LONG, SHORT, or WAIT.
+"
+        f"- Provide realistic entry_price, stop_loss, take_profit, and risk_reward.
+"
         f"- Write trend_4h, trend_1h, and summary in concise, clear Russian."
     )
 
@@ -279,26 +310,38 @@ def _call_gemini_sync(
     api_key: str,
     prompt: str,
     chart_png: bytes,
-) -> TradeAnalysis:
+) -> tuple[TradeAnalysis, str]:
     client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
-            types.Part.from_bytes(data=chart_png, mime_type="image/png"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=TradeAnalysis,
-            temperature=0.2,
-        ),
-    )
+    last_error: Exception | None = None
 
-    if isinstance(response.parsed, TradeAnalysis):
-        return response.parsed
-    if response.text:
-        return TradeAnalysis.model_validate_json(response.text)
-    raise AIAnalystError("Gemini returned an empty response.")
+    for model_name in GEMINI_MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=chart_png, mime_type="image/png"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=TradeAnalysis,
+                    temperature=0.2,
+                ),
+            )
+            if isinstance(response.parsed, TradeAnalysis):
+                return response.parsed, model_name
+            if response.text:
+                return TradeAnalysis.model_validate_json(response.text), model_name
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            err_str = str(exc)
+            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
+                logger.warning("Model %s unavailable (%s), falling back to next model...", model_name, exc)
+                time.sleep(1.0)
+                continue
+            raise
+
+    raise AIAnalystError(f"All Gemini models are currently busy or unavailable. Last error: {last_error}")
 
 
 async def _fetch_kline_pair(
@@ -358,7 +401,7 @@ async def analyze_symbol(
     )
 
     try:
-        analysis = await asyncio.to_thread(_call_gemini_sync, api_key, prompt, chart_png)
+        analysis, model_used = await asyncio.to_thread(_call_gemini_sync, api_key, prompt, chart_png)
     except AIAnalystError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -372,6 +415,7 @@ async def analyze_symbol(
         fib_levels=fib,
         analysis=analysis,
         chart_png=chart_png,
+        model_used=model_used,
     )
 
 
@@ -381,17 +425,31 @@ def format_analysis_caption(result: AnalysisResult, format_price_fn: object) -> 
     action_emoji = {"LONG": "🟢", "SHORT": "🔴", "WAIT": "🟡"}.get(a.action, "⚪️")
 
     price_fmt = format_price_fn if callable(format_price_fn) else (lambda p: f"${p:,.4f}")
+    model_tag = f" · <i>{html.escape(result.model_used)}</i>" if result.model_used else ""
     header = (
-        f"🤖 <b>AI Market Analyst · {html.escape(result.symbol)}</b> ({result.category})\n"
-        f"💵 Цена: <code>{price_fmt(result.current_price)}</code>\n\n"
-        f"{action_emoji} <b>Сигнал: {a.action}</b> (уверенность: <b>{a.confidence}/10</b>)\n"
-        f"• 4H: {html.escape(a.trend_4h)}\n"
-        f"• 1H: {html.escape(a.trend_1h)}\n\n"
-        f"🎯 <b>Торговые уровни:</b>\n"
-        f"• Вход: <code>{price_fmt(a.entry_price)}</code>\n"
-        f"• Stop-Loss: <code>{price_fmt(a.stop_loss)}</code>\n"
-        f"• Take-Profit: <code>{price_fmt(a.take_profit)}</code>\n"
-        f"• R/R: <code>{html.escape(a.risk_reward)}</code>\n\n"
+        f"🤖 <b>AI Market Analyst · {html.escape(result.symbol)}</b> ({result.category}){model_tag}
+"
+        f"💵 Цена: <code>{price_fmt(result.current_price)}</code>
+
+"
+        f"{action_emoji} <b>Сигнал: {a.action}</b> (уверенность: <b>{a.confidence}/10</b>)
+"
+        f"• 4H: {html.escape(a.trend_4h)}
+"
+        f"• 1H: {html.escape(a.trend_1h)}
+
+"
+        f"🎯 <b>Торговые уровни:</b>
+"
+        f"• Вход: <code>{price_fmt(a.entry_price)}</code>
+"
+        f"• Stop-Loss: <code>{price_fmt(a.stop_loss)}</code>
+"
+        f"• Take-Profit: <code>{price_fmt(a.take_profit)}</code>
+"
+        f"• R/R: <code>{html.escape(a.risk_reward)}</code>
+
+"
     )
 
     summary_prefix = "📝 <b>Вывод:</b> "
