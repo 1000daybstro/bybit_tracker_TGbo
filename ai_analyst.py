@@ -5,7 +5,6 @@ import html
 import io
 import logging
 import os
-import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,14 +24,7 @@ from bybit_client import BybitAPIError, BybitClient, Candle
 
 logger = logging.getLogger(__name__)
 
-# Актуальные модели Gemini API (сначала пробуем доступные на бесплатном пуле, затем остальные)
-GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-)
-
+GEMINI_MODEL = "gemini-2.5-flash"
 FIB_RATIOS: tuple[float, ...] = (0.236, 0.382, 0.500, 0.618, 0.786)
 FIB_COLORS: tuple[str, ...] = ("#38bdf8", "#818cf8", "#facc15", "#fb923c", "#f472b6")
 
@@ -47,10 +39,10 @@ class TradeAnalysis(BaseModel):
     trend_4h: str = Field(..., description="Краткая оценка тренда на 4H таймфрейме на русском")
     trend_1h: str = Field(..., description="Краткая оценка тренда на 1H таймфрейме на русском")
     action: Literal["LONG", "SHORT", "WAIT"]
-    confidence: int = Field(..., description="Уверенность от 1 до 10")
-    entry_price: float = Field(..., description="Цена входа (должна быть больше 0)")
-    stop_loss: float = Field(..., description="Цена Stop Loss (должна быть больше 0)")
-    take_profit: float = Field(..., description="Цена Take Profit (должна быть больше 0)")
+    confidence: int = Field(..., ge=1, le=10)
+    entry_price: float = Field(..., gt=0)
+    stop_loss: float = Field(..., gt=0)
+    take_profit: float = Field(..., gt=0)
     risk_reward: str = Field(..., description="Соотношение риск/прибыль, например '1:2.5'")
     summary: str = Field(..., description="Краткий технический вывод и обоснование на русском")
 
@@ -75,7 +67,6 @@ class AnalysisResult:
     fib_levels: FibonacciLevels
     analysis: TradeAnalysis
     chart_png: bytes
-    model_used: str = ""
 
 
 def candles_to_dataframe(candles: list[Candle]) -> pd.DataFrame:
@@ -269,81 +260,59 @@ def _build_gemini_prompt(
         f"- Fib {label}: {price:.6g}" for label, price in fib.levels.items()
     )
     return (
-        f"You are an expert cryptocurrency technical analyst.\n"
+        f"You are a strict, risk-averse institutional swing/intraday crypto technical analyst (1H + 4H).\n"
         f"Analyze the attached 1H candlestick chart (with EMA 20 in cyan, EMA 50 in orange, "
         f"and Fibonacci retracement levels) alongside the 1H and 4H OHLCV metrics for {symbol} ({category}).\n\n"
         f"{_summarize_timeframe('4H Timeframe', df_4h)}\n\n"
         f"{_summarize_timeframe('1H Timeframe', df_1h)}\n\n"
         f"=== Fibonacci Retracement ({fib.direction} swing: low={fib.swing_low:.6g}, high={fib.swing_high:.6g}) ===\n"
         f"{fib_lines}\n\n"
-        f"Instructions:\n"
-        f"- Evaluate 4H trend structure and 1H momentum/pullbacks around EMA(20, 50) and Fibonacci levels.\n"
-        f"- Choose action: LONG, SHORT, or WAIT.\n"
-        f"- Provide realistic entry_price, stop_loss, take_profit, and risk_reward.\n"
-        f"- Write trend_4h, trend_1h, and summary in concise, clear Russian."
+        f"Strict Trading Rules (MANDATORY):\n"
+        f"1. Trend Alignment: Evaluate the 4H macro structure first, then 1H pullbacks around EMA(20, 50) and Fibonacci levels.\n"
+        f"2. NO Counter-Trend Trades: Counter-trend setups against the 4H trend are strictly FORBIDDEN. "
+        f"Only propose LONG in a 4H bullish structure or SHORT in a 4H bearish structure.\n"
+        f"3. Minimum Risk/Reward >= 1:2.0: Potential profit (|take_profit - entry_price|) MUST be at least 2.0x "
+        f"the stop-loss distance (|entry_price - stop_loss|).\n"
+        f"4. Capital Preservation: If the market is in tight sideways chop, lacks clear 1H/4H alignment, "
+        f"or cannot achieve Risk/Reward >= 2.0 cleanly at key technical levels, you MUST output action = 'WAIT' "
+        f"and confidence <= 5.\n"
+        f"5. Output Language: Write trend_4h, trend_1h, and summary in concise, clear Russian."
     )
 
 
-def _discover_available_models(client: genai.Client) -> list[str]:
-    """Query the API for models that actually support generateContent on this key."""
-    discovered: list[str] = []
-    try:
-        for model in client.models.list():
-            name = getattr(model, "name", "") or ""
-            methods = getattr(model, "supported_generation_methods", None) or getattr(model, "supported_actions", None) or []
-            short_name = name.removeprefix("models/")
-            if "gemini" in short_name and not any(
-                skip in short_name for skip in ("embedding", "imagen", "veo", "tts", "live", "transcribe", "aqa")
-            ):
-                if not methods or "generateContent" in methods:
-                    discovered.append(short_name)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Could not list Gemini models dynamically: %s", exc)
-    return discovered
+def calculate_rr_ratio(analysis: TradeAnalysis) -> float:
+    """Calculate absolute Risk/Reward ratio: |TP - entry| / |entry - SL|."""
+    risk = abs(analysis.entry_price - analysis.stop_loss)
+    if risk <= 0:
+        return 0.0
+    reward = abs(analysis.take_profit - analysis.entry_price)
+    return reward / risk
 
 
 def _call_gemini_sync(
     api_key: str,
     prompt: str,
     chart_png: bytes,
-) -> tuple[TradeAnalysis, str]:
+) -> TradeAnalysis:
     client = genai.Client(api_key=api_key)
-    last_error: Exception | None = None
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[
+            types.Part.from_bytes(data=chart_png, mime_type="image/png"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=TradeAnalysis,
+            temperature=0.2,
+        ),
+    )
 
-    # Собираем единый список: сначала приоритетные актуальные модели, затем всё доступное с ключа
-    candidates: list[str] = list(GEMINI_MODELS)
-    for m in _discover_available_models(client):
-        if m not in candidates:
-            candidates.append(m)
-
-    for model_name in candidates:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[
-                    types.Part.from_bytes(data=chart_png, mime_type="image/png"),
-                    prompt,
-                ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=TradeAnalysis,
-                    temperature=0.2,
-                ),
-            )
-            if isinstance(response.parsed, TradeAnalysis):
-                return response.parsed, model_name
-            if response.text:
-                return TradeAnalysis.model_validate_json(response.text), model_name
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            err_str = str(exc)
-            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "400", "INVALID_ARGUMENT")):
-                logger.warning("Model %s failed (%s), trying next...", model_name, exc)
-                time.sleep(0.5)
-                continue
-            raise
-
-    raise AIAnalystError(f"All Gemini models are currently busy or unavailable. Last error: {last_error}")
+    if isinstance(response.parsed, TradeAnalysis):
+        return response.parsed
+    if response.text:
+        return TradeAnalysis.model_validate_json(response.text)
+    raise AIAnalystError("Gemini returned an empty response.")
 
 
 async def _fetch_kline_pair(
@@ -403,7 +372,7 @@ async def analyze_symbol(
     )
 
     try:
-        analysis, model_used = await asyncio.to_thread(_call_gemini_sync, api_key, prompt, chart_png)
+        analysis = await asyncio.to_thread(_call_gemini_sync, api_key, prompt, chart_png)
     except AIAnalystError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -417,19 +386,23 @@ async def analyze_symbol(
         fib_levels=fib,
         analysis=analysis,
         chart_png=chart_png,
-        model_used=model_used,
     )
 
 
-def format_analysis_caption(result: AnalysisResult, format_price_fn: object) -> str:
+def format_analysis_caption(
+    result: AnalysisResult,
+    format_price_fn: object,
+    is_auto: bool = False,
+) -> str:
     """Format TradeAnalysis into a Telegram HTML caption within the 1024-char photo limit."""
     a = result.analysis
     action_emoji = {"LONG": "🟢", "SHORT": "🔴", "WAIT": "🟡"}.get(a.action, "⚪️")
 
     price_fmt = format_price_fn if callable(format_price_fn) else (lambda p: f"${p:,.4f}")
-    model_tag = f" · <i>{html.escape(result.model_used)}</i>" if result.model_used else ""
+    auto_badge = "🔔 <b>AUTO AI SIGNAL</b>\n" if is_auto else ""
     header = (
-        f"🤖 <b>AI Market Analyst · {html.escape(result.symbol)}</b> ({result.category}){model_tag}\n"
+        f"{auto_badge}"
+        f"🤖 <b>AI Market Analyst · {html.escape(result.symbol)}</b> ({result.category})\n"
         f"💵 Цена: <code>{price_fmt(result.current_price)}</code>\n\n"
         f"{action_emoji} <b>Сигнал: {a.action}</b> (уверенность: <b>{a.confidence}/10</b>)\n"
         f"• 4H: {html.escape(a.trend_4h)}\n"
