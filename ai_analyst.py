@@ -25,11 +25,12 @@ from bybit_client import BybitAPIError, BybitClient, Candle
 
 logger = logging.getLogger(__name__)
 
+# Актуальные модели Gemini API (сначала пробуем доступные на бесплатном пуле, затем остальные)
 GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
-    "gemini-3.8-flash-lite",
+    "gemini-4-hydrogen",
 )
 
 FIB_RATIOS: tuple[float, ...] = (0.236, 0.382, 0.500, 0.618, 0.786)
@@ -283,6 +284,24 @@ def _build_gemini_prompt(
     )
 
 
+def _discover_available_models(client: genai.Client) -> list[str]:
+    """Query the API for models that actually support generateContent on this key."""
+    discovered: list[str] = []
+    try:
+        for model in client.models.list():
+            name = getattr(model, "name", "") or ""
+            methods = getattr(model, "supported_generation_methods", None) or getattr(model, "supported_actions", None) or []
+            short_name = name.removeprefix("models/")
+            if "gemini" in short_name and not any(
+                skip in short_name for skip in ("embedding", "imagen", "veo", "tts", "live", "transcribe", "aqa")
+            ):
+                if not methods or "generateContent" in methods:
+                    discovered.append(short_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not list Gemini models dynamically: %s", exc)
+    return discovered
+
+
 def _call_gemini_sync(
     api_key: str,
     prompt: str,
@@ -291,7 +310,13 @@ def _call_gemini_sync(
     client = genai.Client(api_key=api_key)
     last_error: Exception | None = None
 
-    for model_name in GEMINI_MODELS:
+    # Собираем единый список: сначала приоритетные актуальные модели, затем всё доступное с ключа
+    candidates: list[str] = list(GEMINI_MODELS)
+    for m in _discover_available_models(client):
+        if m not in candidates:
+            candidates.append(m)
+
+    for model_name in candidates:
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -312,9 +337,9 @@ def _call_gemini_sync(
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             err_str = str(exc)
-            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
-                logger.warning("Model %s unavailable (%s), falling back to next model...", model_name, exc)
-                time.sleep(1.0)
+            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "400", "INVALID_ARGUMENT")):
+                logger.warning("Model %s failed (%s), trying next...", model_name, exc)
+                time.sleep(0.5)
                 continue
             raise
 
